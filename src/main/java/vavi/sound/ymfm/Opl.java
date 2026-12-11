@@ -1202,17 +1202,18 @@ public abstract class Opl {
             final int RR = 7 * 4;
             final int RS = 5 * 4;
 
-            // determine KSR adjustment for envelope rates
+            // determine KSR adjustment for envelope rates; it applies to the fixed
+            // DP, RR and RS rates as well
             int ksrVal = keycode >> (2 * (op_ksr(opOffs) ^ 1));
-            cache.eg_rate[EG_DEPRESS.ordinal()] = DP;
+            cache.eg_rate[EG_DEPRESS.ordinal()] = effective_rate(DP, ksrVal);
             cache.eg_rate[EG_ATTACK.ordinal()] = effective_rate(op_attack_rate(opOffs) * 4, ksrVal);
             cache.eg_rate[EG_DECAY.ordinal()] = effective_rate(op_decay_rate(opOffs) * 4, ksrVal);
             if (op_eg_sustain(opOffs) != 0) {
                 cache.eg_rate[EG_SUSTAIN.ordinal()] = 0;
-                cache.eg_rate[EG_RELEASE.ordinal()] = ch_sustain(chOffs) != 0 ? RS : effective_rate(op_release_rate(opOffs) * 4, ksrVal);
+                cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(ch_sustain(chOffs) != 0 ? RS : op_release_rate(opOffs) * 4, ksrVal);
             } else {
                 cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
-                cache.eg_rate[EG_RELEASE.ordinal()] = ch_sustain(chOffs) != 0 ? RS : RR;
+                cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(ch_sustain(chOffs) != 0 ? RS : RR, ksrVal);
             }
         }
 
