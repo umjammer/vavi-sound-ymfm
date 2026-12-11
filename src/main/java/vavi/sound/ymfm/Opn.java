@@ -238,7 +238,7 @@ public abstract class Opn {
         }
 
         /** Returns an array of operator indices for each channel */
-        protected static int[] s_fixed_map;
+        // s_fixed_map is defined per subclass (OpnRegisters / OpnaRegisters)
 
         /** read a register value */
         public final int read(int address) {
@@ -753,14 +753,12 @@ public abstract class Opn {
             super(false);
         }
 
-        static {
-            // false
-            s_fixed_map = new int[] {
-                    operator_list(0, 6, 3, 9),  // Channel 0 operators
-                    operator_list(1, 7, 4, 10),  // Channel 1 operators
-                    operator_list(2, 8, 5, 11),  // Channel 2 operators
-            };
-        }
+        // false
+        private static final int[] s_fixed_map = {
+                operator_list(0, 6, 3, 9),  // Channel 0 operators
+                operator_list(1, 7, 4, 10),  // Channel 1 operators
+                operator_list(2, 8, 5, 11),  // Channel 2 operators
+        };
 
         /**
          * Returns an array of operator
@@ -787,17 +785,15 @@ public abstract class Opn {
             super(true);
         }
 
-        static {
-            // true
-            s_fixed_map = new int[] {
-                    operator_list(0, 6, 3, 9),  // Channel 0 operators
-                    operator_list(1, 7, 4, 10),  // Channel 1 operators
-                    operator_list(2, 8, 5, 11),  // Channel 2 operators
-                    operator_list(12, 18, 15, 21),  // Channel 3 operators
-                    operator_list(13, 19, 16, 22),  // Channel 4 operators
-                    operator_list(14, 20, 17, 23),  // Channel 5 operators
-            };
-        }
+        // true
+        private static final int[] s_fixed_map = {
+                operator_list(0, 6, 3, 9),  // Channel 0 operators
+                operator_list(1, 7, 4, 10),  // Channel 1 operators
+                operator_list(2, 8, 5, 11),  // Channel 2 operators
+                operator_list(12, 18, 15, 21),  // Channel 3 operators
+                operator_list(13, 19, 16, 22),  // Channel 4 operators
+                operator_list(14, 20, 17, 23),  // Channel 5 operators
+        };
 
         /**
          * Returns an array of operator
