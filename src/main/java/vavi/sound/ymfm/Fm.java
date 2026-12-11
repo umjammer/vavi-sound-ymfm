@@ -1532,6 +1532,11 @@ abstract class Fm {
         public void engine_timer_expired(int tNum) {
             assert (tNum == 0 || tNum == 1);
 
+            // keep the index in range when assert() is compiled out; GCC otherwise
+            // warns about the m_timer_running[] write below where csm() is a constant 0
+            if (tNum < 0 || tNum > 1)
+                return;
+
             // update status
             if (tNum == 0 && m_regs.enable_timer_a() != 0)
                 set_reset_status(STATUS_TIMERA, 0);
