@@ -931,6 +931,7 @@ public abstract class Opl {
         protected static final int EG_CLOCK_DIVIDER = 1;
         protected static final int CSM_TRIGGER_MASK = 0;
         protected static final boolean EG_HAS_DEPRESS = true;
+        protected static final boolean EG_7BIT = true;
         protected static final boolean MODULATOR_DELAY = true;
         protected static final int STATUS_TIMERA = 0;
         protected static final int STATUS_TIMERB = 0;
@@ -960,6 +961,7 @@ public abstract class Opl {
             getParams().put("EG_CLOCK_DIVIDER", EG_CLOCK_DIVIDER);
             getParams().put("CSM_TRIGGER_MASK", CSM_TRIGGER_MASK);
             getParams().put("EG_HAS_DEPRESS", EG_HAS_DEPRESS);
+            getParams().put("EG_7BIT", EG_7BIT);
             getParams().put("MODULATOR_DELAY", MODULATOR_DELAY);
             getParams().put("STATUS_TIMERA", STATUS_TIMERA);
             getParams().put("STATUS_TIMERB", STATUS_TIMERB);
@@ -1179,10 +1181,9 @@ public abstract class Opl {
             if (ksl != 0)
                 cache.total_level += opl_key_scale_atten(bitfield(block_freq, 9, 3), bitfield(block_freq, 5, 4)) << ksl;
 
-            // 4-bit sustain level, but 15 means 31 so effectively 5 bits
+            // 4-bit sustain level in 3dB steps; unlike OPL, 15 is 45dB, not 93dB;
+            // left unshifted, as only the OPLL's own clock_envelope() reads it
             cache.eg_sustain = op_sustain_level(opOffs);
-            cache.eg_sustain |= (cache.eg_sustain + 1) & 0x10;
-            cache.eg_sustain <<= 5;
 
             // The envelope diagram in the YM2413 datasheet gives values for these
             // in ms from 0->48dB. The attack/decay tables give values in ms from

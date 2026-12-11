@@ -209,6 +209,7 @@ abstract class Fm {
         //       boolean EG_HAS_DEPRESS: True if the chip has a DP ("depress"?) envelope stage (OPLL)
         //        boolean EG_HAS_REVERB: True if the chip has a faux reverb envelope stage (OPQ/OPZ)
         //           boolean EG_HAS_SSG: True if the chip has SSG envelope support (OPN)
+        //              boolean EG_7BIT: True if the envelope has 7 bits of 0.375dB and is cut off near 48dB (OPLL)
         //      boolean MODULATOR_DELAY: True if the modulator is delayed by 1 sample (OPL pre-OPL3)
         //
         private final Map<String, Object> params = new HashMap<>();
@@ -222,6 +223,7 @@ abstract class Fm {
             params.put("EG_HAS_DEPRESS", false);
             params.put("EG_HAS_REVERB", false);
             params.put("EG_HAS_SSG", false);
+            params.put("EG_7BIT", false);
             params.put("MODULATOR_DELAY", false);
         }
 
@@ -307,23 +309,38 @@ abstract class Fm {
     @Serdes
     protected static class Operator<RegisterType extends RegistersBase> {
 
-        /** "quiet" value, used to optimize when we can skip doing work */
-        protected static final int EG_QUIET = 0x380;
+        /**
+         * a 7-bit envelope (EG_7BIT) is kept in the top 7 bits of the usual 10-bit
+         * attenuation, so it moves in steps of 4 and its maximum is 0x1fc (47.6dB)
+         */
+        protected final int EG_MAX;
+
+        /**
+         * "quiet" value, used to optimize when we can skip doing work; a 7-bit
+         * envelope is silent only at its maximum
+         */
+        protected final int EG_QUIET;
+
+        /** true if this operator uses the OPLL 7-bit envelope */
+        private final boolean m_eg_7bit;
 
         /**
          * Constructor.
          */
         protected Operator(Fm.EngineBase<RegisterType> owner, int opOffs) {
+            m_regs = owner.regs();
+            m_owner = owner;
+            m_eg_7bit = (boolean) m_regs.getParams().get("EG_7BIT");
+            EG_MAX = m_eg_7bit ? 0x1fc : 0x3ff;
+            EG_QUIET = m_eg_7bit ? EG_MAX - 1 : 0x380;
             m_choffs = 0;
             m_opoffs = opOffs;
             m_phase = 0;
-            m_env_attenuation = 0x3ff;
+            m_env_attenuation = EG_MAX;
             m_env_state = EG_RELEASE;
             m_ssg_inverted = false;
             m_key_state = 0;
             m_keyon_live = 0;
-            m_regs = owner.regs();
-            m_owner = owner;
         }
 
         /**
@@ -346,7 +363,7 @@ abstract class Fm {
         public void reset() {
             // reset our data
             m_phase = 0;
-            m_env_attenuation = 0x3ff;
+            m_env_attenuation = EG_MAX;
             m_env_state = EG_RELEASE;
             m_ssg_inverted = false;
             m_key_state = 0;
@@ -483,6 +500,11 @@ abstract class Fm {
          * is complete and restarts
          */
         private void start_attack(boolean is_restart /* = false */) {
+            if (m_eg_7bit) {
+                start_attack_opll(is_restart);
+                return;
+            }
+
             // don't change anything if already in attack state
             if (m_env_state == EG_ATTACK)
                 return;
@@ -502,6 +524,26 @@ abstract class Fm {
 
             // if the attack rate >= 62 then immediately go to max attenuation
             if (m_cache.eg_rate[EG_ATTACK.ordinal()] >= 62)
+                m_env_attenuation = 0;
+        }
+
+        /**
+         * Starts the attack phase for OPLL; called when a keyon happens;
+         * on the OPLL, attack rates from 60 up reach 0 at once.
+         */
+        private void start_attack_opll(boolean is_restart) {
+            // don't change anything if already in attack state
+            if (m_env_state == EG_ATTACK)
+                return;
+            m_env_state = EG_ATTACK;
+
+            // reset the phase when we start an attack due to a key on
+            if (!is_restart)
+                m_phase = 0;
+
+            // (OPLL-specific) if the attack rate >= 60 then immediately go to max
+            // attenuation
+            if (m_cache.eg_rate[EG_ATTACK.ordinal()] >= 60)
                 m_env_attenuation = 0;
         }
 
@@ -605,6 +647,11 @@ abstract class Fm {
          * according to the given count.
          */
         private void clock_envelope(int env_counter) {
+            if (m_eg_7bit) {
+                clock_envelope_opll(env_counter);
+                return;
+            }
+
             // handle attack->decay transitions
             if (m_env_state == EG_ATTACK && m_env_attenuation == 0)
                 m_env_state = EG_DECAY;
@@ -669,6 +716,120 @@ abstract class Fm {
         }
 
         /**
+         * Clocks the envelope state according to the given count; the OPLL has a
+         * 7-bit envelope of 0.375dB steps, cut off near 48dB (as in Nuked-OPLL).
+         */
+        private void clock_envelope_opll(int env_counter) {
+            // (OPLL-specific) the attenuation holds the 7-bit level in its top 7
+            // bits; work on the level, and write it back; the level is 16 bits wide
+            // like the attenuation, as the attack step below relies on the same
+            // 16-bit wrap as the generic code
+            final int LEVEL_CUTOFF = 124;
+            int level = (m_env_attenuation >> 2) & 0xffff;
+
+            // (OPLL-specific) a key on that finds the level at the cutoff starts the
+            // attack at once instead of going through DP; the generic clock_keystate()
+            // makes this choice by comparing the attenuation with 0x200, which is
+            // above any 7-bit level, so every key on arrives here in DP; the
+            // transition at the bottom is the other way into the attack, from a DP
+            // that falls to the cutoff, so both are needed
+            if (m_env_state == EG_DEPRESS && level >= LEVEL_CUTOFF) {
+                start_attack(false);
+                level = (m_env_attenuation >> 2) & 0xffff;
+            }
+
+            // (OPLL-specific) a falling envelope that has reached the cutoff level
+            // (124, 46.5dB) drops to the maximum (silence) on the next clock; DP goes
+            // on to the attack instead
+            if (m_env_state != EG_ATTACK && m_env_state != EG_DEPRESS && level >= LEVEL_CUTOFF) {
+                level = 0x7f;
+                m_env_attenuation = (level << 2) & 0xffff;
+            }
+
+            // handle attack->decay transitions
+            if (m_env_state == EG_ATTACK && level == 0)
+                m_env_state = EG_DECAY;
+
+            // handle decay->sustain transitions; it is important to do this immediately
+            // after the attack->decay transition above in the event that the sustain level
+            // is set to 0 (in which case we will skip right to sustain without doing any
+            // decay); as an example where this can be heard, check the cymbals sound
+            // in channel 0 of shinobi's test mode sound #5; (OPLL-specific) decay ends
+            // only within the sustain level's band of 8 steps, so a level that is
+            // already past it keeps decaying
+            if (m_env_state == EG_DECAY && (level >> 3) == m_cache.eg_sustain)
+                m_env_state = EG_SUSTAIN;
+
+            // fetch the appropriate 6-bit rate value from the cache
+            int rate = m_cache.eg_rate[m_env_state.ordinal()];
+
+            // (OPLL-specific) a level step is 4 of the 10-bit steps, so outside the
+            // attack the level moves a quarter as often, to keep the speed in dB:
+            // below rate 48 on the clocks with 2 more zero bits in the fractional
+            // part, from rate 48 up on every clock but with the increments of a rate
+            // 8 lower; below rate 48 the attack keeps its speed but comes in bursts
+            // of 4 clocks in a row, a quarter as often, as the chip's attack climbs
+            // in a few coarse steps
+            int fraction_bits;
+            int burst;
+            if (rate < 12 * 4) {
+                fraction_bits = 13;
+                burst = (m_env_state == EG_ATTACK) ? 4 : 1;
+            } else {
+                fraction_bits = 11;
+                burst = 1;
+                if (m_env_state != EG_ATTACK)
+                    rate -= 2 * 4;
+            }
+
+            // compute the rate shift value; this is the shift needed to
+            // apply to the env_counter such that it becomes a 5.11 fixed
+            // point number
+            int rate_shift = rate >> 2;
+            env_counter <<= rate_shift;
+
+            // (OPLL-specific) see if the fractional part is 0, or one of the first
+            // clocks after 0 in a burst; if not, it's not time to clock
+            if (bitfield(env_counter, 0, fraction_bits) >= (burst << rate_shift))
+                return;
+
+            // determine the increment based on the non-fractional part of env_counter;
+            // (OPLL-specific) the fractional part is fraction_bits wide, not 11
+            int relevant_bits = bitfield(env_counter, (rate_shift <= fraction_bits) ? fraction_bits : rate_shift, 3);
+            int increment = attenuation_increment(rate, relevant_bits);
+
+            // attack is the only one that increases
+            if (m_env_state == EG_ATTACK) {
+                // glitch means that attack rates of 62/63 don't increment if
+                // changed after the initial key on (where they are handled
+                // specially); nukeykt confirms this happens on OPM, OPN, OPL/OPLL
+                // at least so assuming it is true for everyone; (OPLL-specific)
+                // this starts at 60, as in Nuked-OPLL
+                if (rate < 60)
+                    level = (level + ((~level * increment) >> 4)) & 0xffff;
+            }
+
+            // all other cases are similar
+            else {
+                // (OPLL-specific) there is no SSG-EG, so just apply the increment
+                level = (level + increment) & 0xffff;
+
+                // (OPLL-specific) clamp the final 7-bit level
+                if (level >= 0x80)
+                    level = 0x7f;
+            }
+
+            // (OPLL-specific) write the level back before the transition below,
+            // which can set the attenuation to 0
+            m_env_attenuation = (level << 2) & 0xffff;
+
+            // transition from depress to attack; (OPLL-specific) at the cutoff level,
+            // where the generic code uses 0x200
+            if (m_env_state == EG_DEPRESS && level >= LEVEL_CUTOFF)
+                start_attack(false);
+        }
+
+        /**
          * Clocks the 10.10 phase value; the
          * OPN version of the logic has been verified
          * against the Nuked phase generator
@@ -701,7 +862,7 @@ abstract class Fm {
             result += m_cache.total_level;
 
             // clamp to max, apply shift, and return
-            return Math.min(result, 0x3ff);
+            return Math.min(result, EG_MAX);
         }
 
         // internal state
