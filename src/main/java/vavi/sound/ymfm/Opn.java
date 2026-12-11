@@ -1838,9 +1838,10 @@ public abstract class Opn {
                 m_adpcm_b.write(m_address & 0x0f, data);
             } else if (m_address == 0x110) {
                 // 110: IRQ flag control
-                if (bitfield(data, 7) != 0)
+                if (bitfield(data, 7) != 0) {
                     m_fm.set_reset_status(0, 0xff);
-                else {
+                    m_adpcm_b.clear_status(ChannelB.STATUS_EOS | ChannelB.STATUS_PLAYING);
+                } else {
                     m_flag_control = data;
                     m_fm.set_irq_mask(m_irq_enable & ~m_flag_control & 0x1f);
                 }
@@ -2748,6 +2749,8 @@ public abstract class Opn {
                 // 1C: EOS flag reset
                 m_flag_mask = ~data & EOS_FLAGS_MASK;
                 m_eos_status &= ~(data & EOS_FLAGS_MASK);
+                if (bitfield(data, 7) != 0)
+                    m_adpcm_b.clear_status(ChannelB.STATUS_EOS);
             } else {
                 // 1D-FF: write to FM
                 m_fm.write(m_address, data);

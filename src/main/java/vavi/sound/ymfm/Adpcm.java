@@ -526,6 +526,8 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
     //
 
     //
+    // See https://github.com/hyano/opna-analyze/blob/main/doc/OPNA.md for details on ADPCM timing
+    //
     // ADPCM-B register map:
     //
     //      System-wide registers:
@@ -597,6 +599,10 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         }
 
         // direct read/write access
+
+        public int read(int index) {
+            return m_regData[index];
+        }
 
         public void write(int index, int data) {
             m_regData[index] = data;
@@ -706,9 +712,18 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         static final int STEP_MIN = 127;
         static final int STEP_MAX = 24576;
 
-        public static final byte STATUS_EOS = 0x01;
-        public static final byte STATUS_BRDY = 0x02;
-        public static final byte STATUS_PLAYING = 0x04;
+        private static final int LATCH_ADDRESS = 0xffff_ffff;
+
+        // publicly visible status bits
+        public static final int STATUS_EOS = 0x01;
+        public static final int STATUS_BRDY = 0x02;
+        public static final int STATUS_PLAYING = 0x04;
+
+        // internal status bits
+        private static final int STATUS_EXTERNAL = STATUS_EOS | STATUS_BRDY | STATUS_PLAYING;
+        private static final int STATUS_INTERNAL_DRAIN = 0x08;
+        private static final int STATUS_INTERNAL_PLAYING = 0x10;
+        private static final int STATUS_INTERNAL_SUPPRESS_WRITE = 0x20;
 
         /**
          * Constructor.
@@ -716,13 +731,13 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         public ChannelB(Adpcm.EngineB owner, int addrShift) {
             m_address_shift = addrShift;
             m_status = STATUS_BRDY;
-            m_curNibble = 0;
-            m_curByte = 0;
-            m_dummy_read = 0;
+            m_buffer = 0;
+            m_nibbles = 0;
             m_position = 0;
             m_curAddress = 0;
             m_accumulator = 0;
-            m_prev_accum = 0;
+            m_output = 0;
+            m_prev_output = 0;
             m_adpcm_step = STEP_MIN;
             m_regs = owner.regs();
             m_owner = owner;
@@ -733,13 +748,13 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
          */
         public void reset() {
             m_status = STATUS_BRDY;
-            m_curNibble = 0;
-            m_curByte = 0;
-            m_dummy_read = 0;
+            m_buffer = 0;
+            m_nibbles = 0;
             m_position = 0;
             m_curAddress = 0;
             m_accumulator = 0;
-            m_prev_accum = 0;
+            m_output = 0;
+            m_prev_output = 0;
             m_adpcm_step = STEP_MIN;
         }
 
@@ -767,79 +782,71 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
          */
         public void clock() {
             // only process if active and not recording (which we don't support)
-            if (m_regs.execute() == 0 || m_regs.record() != 0 || (m_status & STATUS_PLAYING) == 0) {
-                m_status &= ~STATUS_PLAYING;
+            if (m_regs.execute() == 0 || m_regs.record() != 0 || (m_status & STATUS_INTERNAL_PLAYING) == 0) {
+                m_prev_output = m_output;
+                m_position = 0;
+                set_reset_status(0, STATUS_INTERNAL_PLAYING);
                 return;
             }
 
             // otherwise, advance the step
             int position = m_position + m_regs.delta_n();
-            m_position = position;
+            m_position = position & 0xffff;
             if (position < 0x1_0000)
                 return;
 
-            // if we're about to process nibble 0, fetch sample
-            if (m_curNibble == 0) {
-                // playing from RAM/ROM
-                if (m_regs.external() != 0)
-                    m_curByte = m_owner.intf().ymfm_external_read(ADPCM_B, m_curAddress);
-            }
+            // if we have nibbles available, process them
+            if (m_nibbles != 0) {
+                // fetch the next nibble
+                int data = consume_nibbles(1);
 
-            // extract the nibble from our current byte
-            int data = (m_curByte << (4 * m_curNibble)) >> 4;
-            m_curNibble ^= 1;
+                // forecast to next forecast: 1/8, 3/8, 5/8, 7/8, 9/8, 11/8, 13/8, 15/8
+                int delta = (2 * bitfield(data, 0, 3) + 1) * m_adpcm_step / 8;
+                if (bitfield(data, 3) != 0)
+                    delta = -delta;
 
-            // we just processed the last nibble
-            if (m_curNibble == 0) {
-                // if playing from RAM/ROM, check the end/limit address or advance
-                if (m_regs.external() != 0) {
-                    // handle the sample end, either repeating or stopping
-                    if (at_end()) {
-                        // if repeating, go back to the start
-                        if (m_regs.repeat() != 0)
-                            load_start();
+                // add and clamp to 16 bits
+                m_accumulator = clamp(m_accumulator + delta, -32768, 32767);
 
-                            // otherwise, done; set the EOS bit
-                        else {
-                            m_accumulator = 0;
-                            m_prev_accum = 0;
-                            m_status = (m_status & ~STATUS_PLAYING) | STATUS_EOS;
-                            log_keyon.log(Level.DEBUG, "%s".formatted("ADPCM EOS"));
-                            return;
-                        }
-                    }
+                // scale the ADPCM step: 0.9, 0.9, 0.9, 0.9, 1.2, 1.6, 2.0, 2.4
+                m_adpcm_step = clamp((m_adpcm_step * s_step_scale[bitfield(data, 0, 3)]) / 64, STEP_MIN, STEP_MAX);
 
-                    // wrap at the limit address
-                    else if (at_limit())
-                        m_curAddress = 0;
+                // make the new output equal to the accumulator
+                m_prev_output = m_output;
+                m_output = m_accumulator;
 
-                        // otherwise, advance the current address
-                    else {
-                        m_curAddress++;
-                        m_curAddress &= 0xff_ffff;
-                    }
-                }
+                // if we've drained all the nibbles, that means we're at a repeat point or end of sample
+                if (m_nibbles == 0) {
+                    // reset the ADPCM state (but leave output alone)
+                    m_accumulator = 0;
+                    m_adpcm_step = STEP_MIN;
 
-                // if CPU-driven, copy the next byte and request more
-                else {
-                    m_curByte = m_regs.cpudata();
-                    m_status |= STATUS_BRDY;
+                    // always set EOS bit, even if repeating
+                    set_reset_status(STATUS_EOS);
+                    log_keyon.log(Level.DEBUG, "%s".formatted("ADPCM EOS"));
+
+                    // clear playing flag if we're not repeating
+                    if (m_regs.repeat() == 0)
+                        set_reset_status(0, STATUS_INTERNAL_PLAYING);
                 }
             }
 
-            // remember previous value for interpolation
-            m_prev_accum = m_accumulator;
+            // if we don't have at least 3 nibbles in the buffer, request more data
+            if ((m_status & STATUS_INTERNAL_PLAYING) != 0 && m_nibbles < 3) {
+                // if we hit the end address after this fetch, handle looping/ending
+                if (request_data()) {
+                    // the final 3 samples are not played; chop them from the stream
+                    consume_nibbles(3);
 
-            // forecast to next forecast: 1/8, 3/8, 5/8, 7/8, 9/8, 11/8, 13/8, 15/8
-            int delta = (2 * bitfield(data, 0, 3) + 1) * m_adpcm_step / 8;
-            if (bitfield(data, 3) != 0)
-                delta = -delta;
+                    // this should always end up as 1; the logic above assumes we will hit
+                    // 0 nibbles after processing the next one
+                    assert m_nibbles == 1;
 
-            // add and clamp to 16 bits
-            m_accumulator = clamp(m_accumulator + delta, -32768, 32767);
-
-            // scale the ADPCM step: 0.9, 0.9, 0.9, 0.9, 1.2, 1.6, 2.0, 2.4
-            m_adpcm_step = clamp((m_adpcm_step * s_step_scale[bitfield(data, 0, 3)]) / 64, STEP_MIN, STEP_MAX);
+                    // if repeating, set the current address back to start for next fetch
+                    if (m_regs.repeat() != 0)
+                        latch_addresses();
+                }
+            }
         }
 
         /**
@@ -852,7 +859,7 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
                 return;
 
             // do a linear interpolation between samples
-            int result = (m_prev_accum * ((m_position ^ 0xffff) + 1) + m_accumulator * m_position) >> 16;
+            int result = (m_prev_output * ((m_position ^ 0xffff) + 1) + m_output * m_position) >> 16;
 
             // apply volume (level) in a linear fashion and reduce
             result = (result * m_regs.level()) >> (8 + rShift);
@@ -866,7 +873,12 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
 
         /** return the status register */
         public final int status() {
-            return m_status;
+            return m_status & STATUS_EXTERNAL;
+        }
+
+        /** clear bits in the status register */
+        public final void clear_status(int status) {
+            m_status &= ~(status & STATUS_EXTERNAL);
         }
 
         /**
@@ -876,32 +888,9 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
             int result = 0;
 
             // register 8 reads over the bus under some conditions
-            if (regNum == 0x08 && m_regs.execute() == 0 && m_regs.record() == 0 && m_regs.external() != 0) {
-                // two dummy reads are consumed first
-                if (m_dummy_read != 0) {
-                    load_start();
-                    m_dummy_read--;
-                }
+            if (regNum == 0x08 && m_regs.execute() == 0 && m_regs.record() == 0 && m_regs.external() != 0)
+                result = read_ram();
 
-                // read the data
-                else {
-                    // read from outside of the chip
-                    result = m_owner.intf().ymfm_external_read(ADPCM_B, m_curAddress++);
-
-                    // did we hit the end? if so, signal EOS
-                    if (at_end()) {
-                        m_status = STATUS_EOS | STATUS_BRDY;
-                        log_keyon.log(Level.DEBUG, "%s".formatted("ADPCM EOS"));
-                    } else {
-                        // signal ready
-                        m_status = STATUS_BRDY;
-                    }
-
-                    // wrap at the limit address
-                    if (at_limit())
-                        m_curAddress = 0;
-                }
-            }
             return result;
         }
 
@@ -912,62 +901,83 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
             // register 0 can do a reset; also use writes here to reset the
             // dummy read counter
             if (regNum == 0x00) {
-                if (m_regs.execute() == 0) {
-                    load_start();
+                // reset flag stops playback and holds output, but does not clear the
+                // externally-visible playing flag
+                if (m_regs.resetflag() != 0)
+                    set_reset_status(STATUS_BRDY | (((m_status & STATUS_INTERNAL_PLAYING) != 0) ? STATUS_EOS : 0), STATUS_INTERNAL_PLAYING);
 
-                    // don't log masked channels
-                    if ((Debug.GLOBAL_ADPCM_B_CHANNEL_MASK & 1) != 0)
-                        log_keyon.log(Level.DEBUG, "KeyOn ADPCM-B: rep=%d spk=%d pan=%d%d dac=%d 8b=%d rom=%d ext=%d rec=%d start=%04X end=%04X pre=%04X dn=%04X lvl=%02X lim=%04X".formatted(
-                                m_regs.repeat(),
-                                m_regs.speaker(),
-                                m_regs.pan_left(),
-                                m_regs.pan_right(),
-                                m_regs.dac_enable(),
-                                m_regs.dram_8bit(),
-                                m_regs.rom_ram(),
-                                m_regs.external(),
-                                m_regs.record(),
-                                m_regs.start(),
-                                m_regs.end(),
-                                m_regs.prescale(),
-                                m_regs.delta_n(),
-                                m_regs.level(),
-                                m_regs.limit()));
-                } else
-                    m_status &= ~STATUS_EOS;
-                if (m_regs.resetflag() == 0)
-                    reset();
-                if (m_regs.external() == 0)
-                    m_dummy_read = 2;
+                // all other modes set up for an operation
+                else {
+                    // initialize the core state; appears to leave EOS flag alone until next execute
+                    set_reset_status(STATUS_BRDY, STATUS_PLAYING | STATUS_INTERNAL_DRAIN | STATUS_INTERNAL_PLAYING | STATUS_INTERNAL_SUPPRESS_WRITE);
+
+                    // flag the address to be latched at the next access; this is necessary
+                    // because it is allowed to program the start/stop addresses after this
+                    // command byte is written
+                    m_curAddress = LATCH_ADDRESS;
+
+                    // if playing, set the playing status
+                    if (m_regs.execute() != 0) {
+                        m_buffer = 0;
+                        m_nibbles = 0;
+                        m_position = 0;
+                        m_accumulator = 0;
+                        m_adpcm_step = STEP_MIN;
+                        m_output = 0;
+
+                        set_reset_status(STATUS_PLAYING | STATUS_INTERNAL_PLAYING, STATUS_EOS);
+
+                        // don't log masked channels
+                        if ((Debug.GLOBAL_ADPCM_B_CHANNEL_MASK & 1) != 0)
+                            log_keyon.log(Level.DEBUG, "KeyOn ADPCM-B: rep=%d spk=%d pan=%d%d dac=%d 8b=%d rom=%d ext=%d rec=%d start=%04X end=%04X pre=%04X dn=%04X lvl=%02X lim=%04X".formatted(
+                                    m_regs.repeat(),
+                                    m_regs.speaker(),
+                                    m_regs.pan_left(),
+                                    m_regs.pan_right(),
+                                    m_regs.dac_enable(),
+                                    m_regs.dram_8bit(),
+                                    m_regs.rom_ram(),
+                                    m_regs.external(),
+                                    m_regs.record(),
+                                    m_regs.start(),
+                                    m_regs.end(),
+                                    m_regs.prescale(),
+                                    m_regs.delta_n(),
+                                    m_regs.level(),
+                                    m_regs.limit()));
+                    }
+                }
             }
 
             // register 8 writes over the bus under some conditions
             else if (regNum == 0x08) {
-                // if writing from the CPU during execute, clear the ready flag
-                if (m_regs.execute() != 0 && m_regs.record() == 0 && m_regs.external() == 0)
-                    m_status &= ~STATUS_BRDY;
-
-                    // if writing during "record", pass through as data
-                else if (m_regs.execute() == 0 && m_regs.record() != 0 && m_regs.external() != 0) {
-                    // clear out dummy reads and set start address
-                    if (m_dummy_read != 0) {
-                        load_start();
-                        m_dummy_read = 0;
-                    }
-
-                    // did we hit the end? if so, signal EOS
-                    if (at_end()) {
-                        log_keyon.log(Level.DEBUG, "%s".formatted("ADPCM EOS"));
-                        m_status = STATUS_EOS | STATUS_BRDY;
-                    }
-
-                    // otherwise, write the data and signal ready
-                    else {
-                        m_owner.intf().ymfm_external_write(ADPCM_B, m_curAddress++, value);
-                        m_status = STATUS_BRDY;
-                    }
+                // writing during execute
+                if (m_regs.execute() != 0) {
+                    // if writing from the CPU during execute, clear the ready flag; data will be picked
+                    // up on next fetch
+                    if (m_regs.record() == 0 && m_regs.external() == 0)
+                        set_reset_status(0, STATUS_BRDY);
                 }
+
+                // if writing to external data, process record mode, which writes data to RAM
+                else if (m_regs.external() != 0 && m_regs.record() != 0)
+                    write_ram(value);
+
+                // writes in external non-record mode appear to behave like a read in that it will advance
+                // the address and consume a nibble, but the last written value will still be present
+                else
+                    read_ram();
             }
+        }
+
+        /** update the status register */
+        private void set_reset_status(int set) {
+            set_reset_status(set, 0);
+        }
+
+        /** update the status register */
+        private void set_reset_status(int set, int reset) {
+            m_status = (m_status & ~reset) | set;
         }
 
         /**
@@ -989,27 +999,160 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         }
 
         /**
-         * Loads the start address and initialize the state.
+         * Advances the address, checking for end/limit values at programmed boundaries;
+         * returns true if the end is hit.
          */
-        private void load_start() {
-            m_status = (m_status & ~STATUS_EOS) | STATUS_PLAYING;
+        private boolean advance_address() {
+            // if we're fetching the last byte of a unit, check ending conditions
+            int shift = address_shift();
+            int mask = (1 << shift) - 1;
+
+            // should never get here with an uninitialized current address
+            assert m_curAddress != LATCH_ADDRESS;
+
+            // if at the end of a unit, check for end/limit
+            if ((m_curAddress & mask) == mask) {
+                // shift off the low address bits and check against the end
+                int unitaddr = m_curAddress >>> shift;
+                if (unitaddr == m_regs.end())
+                    return true;
+
+                // wrap at the limit address; this does not report any status
+                else if (unitaddr == m_regs.limit()) {
+                    m_curAddress = 0;
+                    return false;
+                }
+            }
+
+            // advance the address
+            m_curAddress = (m_curAddress + 1) & 0xff_ffff;
+            return false;
+        }
+
+        /**
+         * Requests another byte of data for the buffer; used by both playback and
+         * data reading code.
+         */
+        private boolean request_data() {
+            // pick up the current address if this is the first read
+            if (m_curAddress == LATCH_ADDRESS)
+                latch_addresses();
+
+            // if CPU-driven, just set the flag and return true
+            if (m_regs.external() == 0) {
+                // if data was written, consume it
+                if ((m_status & STATUS_BRDY) == 0)
+                    append_buffer_byte(m_regs.cpudata());
+                set_reset_status(STATUS_BRDY);
+                return false;
+            }
+
+            // append the new byte to our buffer; also write to the cpudata register to match
+            // behavior of dummy reads from real chip
+            int data = m_owner.intf().ymfm_external_read(ADPCM_B, m_curAddress);
+            append_buffer_byte(data);
+            m_regs.write(0x08, data);
+
+            // advance the address, returning true if we hit the end
+            return advance_address();
+        }
+
+        /**
+         * Performs a read cycle from RAM/ROM.
+         */
+        private int read_ram() {
+            // if this is the first read, ensure there is at least 2 bytes of data available,
+            // padding with the cpudata register if needed
+            if (m_curAddress == LATCH_ADDRESS) {
+                set_reset_status(0, STATUS_INTERNAL_DRAIN);
+                while (m_nibbles < 4)
+                    append_buffer_byte(m_regs.cpudata());
+            }
+
+            // if we have the nibbles, return them
+            int result = consume_nibbles(2);
+            set_reset_status(STATUS_BRDY);
+
+            // if we previously hit the end and we're draining, see if we're out
+            if ((m_status & STATUS_INTERNAL_DRAIN) != 0) {
+                // if we run out of nibbles, mark end of sample and reset the address
+                if (m_nibbles == 0) {
+                    set_reset_status(STATUS_EOS, STATUS_INTERNAL_DRAIN);
+
+                    // if repeating, add one dummy sample and issue a fetch of the first byte
+                    if (m_regs.repeat() != 0) {
+                        append_buffer_byte(m_regs.cpudata());
+                        m_curAddress = m_regs.start() << address_shift();
+                        request_data();
+                    }
+
+                    // otherwise, reset the address
+                    else
+                        m_curAddress = LATCH_ADDRESS;
+                }
+            }
+
+            // if not draining, then request more data and start draining if we hit the end
+            else if (request_data())
+                set_reset_status(STATUS_INTERNAL_DRAIN);
+
+            return result;
+        }
+
+        /**
+         * Performs a write cycle to RAM.
+         */
+        private void write_ram(int value) {
+            // normal write case, unsuppressed
+            if ((m_status & STATUS_INTERNAL_SUPPRESS_WRITE) == 0) {
+                // latch the current address if this is the first write
+                if (m_curAddress == LATCH_ADDRESS)
+                    latch_addresses();
+
+                // write the data
+                m_owner.intf().ymfm_external_write(ADPCM_B, m_curAddress, value);
+                set_reset_status(STATUS_BRDY);
+
+                // advance; if we hit the end, signal EOS and put ourselves back in the latching state
+                if (advance_address()) {
+                    set_reset_status(STATUS_EOS);
+                    m_curAddress = LATCH_ADDRESS;
+
+                    // in the repeat case, suppress further writes
+                    if (m_regs.repeat() != 0)
+                        set_reset_status(STATUS_INTERNAL_SUPPRESS_WRITE);
+                }
+            }
+
+            // suppressed writes after reaching stop address in repeat mode; note that this runs
+            // immediately after the EOS condition above, as well as on subsequent writes
+            if ((m_status & STATUS_INTERNAL_SUPPRESS_WRITE) != 0) {
+                // reset the buffer to 4 nibbles with 0 and the value written, then trigger a read
+                // cycle which will consume the 0 and clock in the next byte, leaving the value
+                // written as the next byte to consume
+                m_buffer = (value & 0xff) << 16;
+                m_nibbles = 4;
+                read_ram();
+            }
+        }
+
+        /** latch the current address */
+        private void latch_addresses() {
             m_curAddress = m_regs.external() != 0 ? (m_regs.start() << address_shift()) : 0;
-            m_curNibble = 0;
-            m_curByte = 0;
-            m_position = 0;
-            m_accumulator = 0;
-            m_prev_accum = 0;
-            m_adpcm_step = STEP_MIN;
         }
 
-        /** limit checker; stops at the last byte of the chunk described by address_shift() */
-        private boolean at_limit() {
-            return (m_curAddress == (((m_regs.limit() + 1) << address_shift()) - 1));
+        /** append a byte to our internal buffer */
+        private void append_buffer_byte(int data) {
+            m_buffer |= (data & 0xff) << (24 - 4 * m_nibbles);
+            m_nibbles += 2;
         }
 
-        /** end checker; stops at the last byte of the chunk described by address_shift() */
-        private boolean at_end() {
-            return (m_curAddress == (((m_regs.end() + 1) << address_shift()) - 1));
+        /** consume the requested number of nibbles from the buffer */
+        private int consume_nibbles(int count) {
+            int result = m_buffer >>> (32 - 4 * count);
+            m_buffer <<= 4 * count;
+            m_nibbles = (m_nibbles > count) ? (m_nibbles - count) : 0;
+            return result;
         }
 
         // internal state
@@ -1019,27 +1162,27 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         /** currently playing? */
         @Element(sequence = 1)
         private int m_status;
-        /** index of the current nibble */
+        /** buffer of bytes read, left-justified */
         @Element(sequence = 2)
-        private int m_curNibble;
-        /** current byte of data */
+        private int m_buffer;
+        /** number of nibbles in m_bytebuffer */
         @Element(sequence = 3)
-        private int m_curByte;
-        /** dummy read tracker */
-        @Element(sequence = 4)
-        private int m_dummy_read;
+        private int m_nibbles;
         /** current fractional position */
-        @Element(sequence = 5)
+        @Element(sequence = 4)
         private int m_position;
         /** current address */
-        @Element(sequence = 6)
+        @Element(sequence = 5)
         private int m_curAddress;
         /** accumulator */
-        @Element(sequence = 7)
+        @Element(sequence = 6)
         private int m_accumulator;
-        /** previous accumulator (for linear interp) */
+        /** current output value */
+        @Element(sequence = 7)
+        private int m_output;
+        /** previous output value (for linear interp) */
         @Element(sequence = 8)
-        private int m_prev_accum;
+        private int m_prev_output;
         /** next forecast */
         @Element(sequence = 9)
         private int m_adpcm_step;
@@ -1139,6 +1282,10 @@ logger.log(Level.DEBUG, "adpcmA: %d".formatted(m_curAddress));
         /** status */
         public final int status() {
             return m_channel.status();
+        }
+
+        public final void clear_status(int status) {
+            m_channel.clear_status(status);
         }
 
         /** Returns a reference to our interface */

@@ -1848,6 +1848,8 @@ public abstract class Opl {
             switch (m_address) {
                 case 0x04:  // IRQ control
                     m_fm.write(m_address, data);
+                    if ((data & STATUS_ADPCM_B_EOS) != 0)
+                        m_adpcm_b.clear_status(Adpcm.ChannelB.STATUS_EOS);
                     read_status();
                     break;
 
