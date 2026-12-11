@@ -3,7 +3,7 @@
 
   <groupId>vavi</groupId>
   <artifactId>vavi-sound-ymfm</artifactId>
-  <version>0.0.17</version>
+  <version>0.0.18</version>
 
   <profiles>
     <profile>
