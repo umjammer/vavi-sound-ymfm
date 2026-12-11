@@ -920,6 +920,7 @@ abstract class Pcm {
         public void save(OutputStream os) throws IOException {
             // save our data
             Serdes.Util.serialize(this, os);
+            m_regs.save(os);
 
             // save channel state
             for (int chnum = 0; chnum < CHANNELS; chnum++)
@@ -932,10 +933,14 @@ abstract class Pcm {
         public void restore(InputStream is) throws IOException {
             // save our data
             Serdes.Util.deserialize(is, this);
+            m_regs.restore(is);
 
             // save channel state
             for (int chnum = 0; chnum < CHANNELS; chnum++)
                 m_channel[chnum].restore(is);
+
+            // invalidate any caches
+            m_modified_channels = ALL_CHANNELS;
         }
 
         /**

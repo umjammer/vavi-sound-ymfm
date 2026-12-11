@@ -30,6 +30,8 @@
 
 package vavi.sound.ymfm;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -213,6 +215,11 @@ public abstract class Opm {
         @Override
         public void save(OutputStream os) throws IOException {
             Serdes.Util.serialize(this, os);
+
+            // the noise waveform is filled in as the LFO runs
+            DataOutputStream dos = new DataOutputStream(os);
+            for (int v : m_lfo_waveform[3])
+                dos.writeInt(v);
         }
 
         /**
@@ -221,6 +228,11 @@ public abstract class Opm {
         @Override
         public void restore(InputStream is) throws IOException {
             Serdes.Util.deserialize(is, this);
+
+            // the noise waveform is filled in as the LFO runs
+            DataInputStream dis = new DataInputStream(is);
+            for (int i = 0; i < m_lfo_waveform[3].length; i++)
+                m_lfo_waveform[3][i] = dis.readInt();
         }
 
         /** map channel number to register offset */
