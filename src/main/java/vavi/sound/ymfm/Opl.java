@@ -931,7 +931,7 @@ public abstract class Opl {
         protected static final int EG_CLOCK_DIVIDER = 1;
         protected static final int CSM_TRIGGER_MASK = 0;
         protected static final boolean EG_HAS_DEPRESS = true;
-        protected static final boolean EG_7BIT = true;
+        protected static final boolean EG_LOW_PRECISION = true;
         protected static final boolean MODULATOR_DELAY = true;
         protected static final int STATUS_TIMERA = 0;
         protected static final int STATUS_TIMERB = 0;
@@ -961,7 +961,7 @@ public abstract class Opl {
             getParams().put("EG_CLOCK_DIVIDER", EG_CLOCK_DIVIDER);
             getParams().put("CSM_TRIGGER_MASK", CSM_TRIGGER_MASK);
             getParams().put("EG_HAS_DEPRESS", EG_HAS_DEPRESS);
-            getParams().put("EG_7BIT", EG_7BIT);
+            getParams().put("EG_LOW_PRECISION", EG_LOW_PRECISION);
             getParams().put("MODULATOR_DELAY", MODULATOR_DELAY);
             getParams().put("STATUS_TIMERA", STATUS_TIMERA);
             getParams().put("STATUS_TIMERB", STATUS_TIMERB);
@@ -1199,22 +1199,26 @@ public abstract class Opl {
             // the instrument data. In this case, Relief Pitcher's credit sound bears out
             // that the Release Rate is used during sustain, and that the constant RR
             // (or RS) is used during the release phase.
-            final int DP = 12 * 4;
-            final int RR = 7 * 4;
-            final int RS = 5 * 4;
+            final int DP = 12;
+            final int RR = 7;
+            final int RS = 5;
 
             // determine KSR adjustment for envelope rates; it applies to the fixed
             // DP, RR and RS rates as well
             int ksrVal = keycode >> (2 * (op_ksr(opOffs) ^ 1));
-            cache.eg_rate[EG_DEPRESS.ordinal()] = effective_rate(DP, ksrVal);
+            cache.eg_rate[EG_DEPRESS.ordinal()] = effective_rate(DP * 4, ksrVal);
             cache.eg_rate[EG_ATTACK.ordinal()] = effective_rate(op_attack_rate(opOffs) * 4, ksrVal);
             cache.eg_rate[EG_DECAY.ordinal()] = effective_rate(op_decay_rate(opOffs) * 4, ksrVal);
+
+            // compute baseline raw sustain/release values based on operator/channel sustain
+            int raw_sustain;
+            int raw_release;
             if (op_eg_sustain(opOffs) != 0) {
-                cache.eg_rate[EG_SUSTAIN.ordinal()] = 0;
-                cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(ch_sustain(chOffs) != 0 ? RS : op_release_rate(opOffs) * 4, ksrVal);
+                raw_sustain = 0;
+                raw_release = ch_sustain(chOffs) != 0 ? RS : op_release_rate(opOffs);
             } else {
-                cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
-                cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(ch_sustain(chOffs) != 0 ? RS : RR, ksrVal);
+                raw_sustain = op_release_rate(opOffs);
+                raw_release = ch_sustain(chOffs) != 0 ? RS : RR;
             }
 
             // the modulator does not release on key off: its envelope holds until the
@@ -1223,10 +1227,14 @@ public abstract class Opl {
             // fixed RR of percussive instruments applies to carriers only
             if (bitfield(opOffs, 0) == 0) {
                 if (!(rhythm_enable() != 0 && chOffs >= 7))
-                    cache.eg_rate[EG_RELEASE.ordinal()] = 0;
+                    raw_release = 0;
                 else if (op_eg_sustain(opOffs) == 0 && ch_sustain(chOffs) == 0)
-                    cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
+                    raw_release = op_release_rate(opOffs);
             }
+
+            // set final values after applying KSR
+            cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(raw_sustain * 4, ksrVal);
+            cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(raw_release * 4, ksrVal);
         }
 
         /**
