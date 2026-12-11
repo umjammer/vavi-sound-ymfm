@@ -3042,11 +3042,20 @@ public abstract class Opn {
 
         /**
          * Handles a write to the data register.
+         * <p>
+         * The YM2612 has two register banks: the first holds channels 1-3 and the
+         * mode registers, the second holds channels 4-6. The address port written
+         * to chooses the bank, and the chip remembers that choice: a channel or
+         * operator register (30-B6 in either bank) then takes its value from either
+         * data port. The mode registers (21-2B) exist only in the first bank and
+         * take their value only from the first data port.
          */
         public void write_data(int data) {
-            // ignore if paired with upper address
-            if (bitfield(m_address, 8) != 0)
+            // 100-1FF: the same as a write to the upper data register
+            if (bitfield(m_address, 8) != 0) {
+                write_data_hi(data);
                 return;
+            }
 
             if (m_address == 0x2a) {
                 // 2A: DAC data (most significant 8 bits)
@@ -3078,11 +3087,11 @@ public abstract class Opn {
          * Handles a write to the upper data register.
          */
         public void write_data_hi(int data) {
-            // ignore if paired with upper address
-            if (bitfield(m_address, 8) == 0)
+            // 00-2F, 100-12F: the mode registers take data from the lower port only
+            if ((m_address & 0xff) < 0x30)
                 return;
 
-            // 100-1FF: write to FM
+            // 30-FF, 130-1FF: write to FM
             m_fm.write(m_address, data);
 
             // mark busy for a bit
