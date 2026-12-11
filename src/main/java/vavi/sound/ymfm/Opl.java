@@ -1749,6 +1749,7 @@ public abstract class Opl {
         public void save(OutputStream os) throws IOException {
             Serdes.Util.serialize(this, os);
             m_fm.save(os);
+            m_adpcm_b.save(os);
         }
 
         /**
@@ -1758,6 +1759,7 @@ public abstract class Opl {
         public void restore(InputStream is) throws IOException {
             Serdes.Util.deserialize(is, this);
             m_fm.restore(is);
+            m_adpcm_b.restore(is);
         }
 
         // pass-through helpers
