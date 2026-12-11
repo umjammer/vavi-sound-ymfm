@@ -1386,8 +1386,10 @@ abstract class Fm {
                 assert m_regs.noise_enable() == 0;
 
                 // precompute the operator 13+17 phase selection value
-                int op13phase = m_operator[13].phase();
-                int op17phase = m_operator[17].phase();
+                int op13 = (OPERATORS > 13) ? 13 : 0;
+                int op17 = (OPERATORS > 17) ? 17 : 0;
+                int op13phase = m_operator[op13].phase();
+                int op17phase = m_operator[op17].phase();
                 int phase_select = (bitfield(op13phase, 2) ^ bitfield(op13phase, 7)) | bitfield(op13phase, 3) | (bitfield(op17phase, 5) ^ bitfield(op17phase, 3));
 
                 // sum over all the desired channels
