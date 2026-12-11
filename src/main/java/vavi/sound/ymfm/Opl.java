@@ -1215,6 +1215,17 @@ public abstract class Opl {
                 cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
                 cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(ch_sustain(chOffs) != 0 ? RS : RR, ksrVal);
             }
+
+            // the modulator does not release on key off: its envelope holds until the
+            // next key on; in rhythm mode, HH and TOM sit in the modulator slots of
+            // channels 7 and 8 and release at their own RR whatever EGT, since the
+            // fixed RR of percussive instruments applies to carriers only
+            if (bitfield(opOffs, 0) == 0) {
+                if (!(rhythm_enable() != 0 && chOffs >= 7))
+                    cache.eg_rate[EG_RELEASE.ordinal()] = 0;
+                else if (op_eg_sustain(opOffs) == 0 && ch_sustain(chOffs) == 0)
+                    cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
+            }
         }
 
         /**
