@@ -209,6 +209,7 @@ abstract class Fm {
         //       boolean EG_HAS_DEPRESS: True if the chip has a DP ("depress"?) envelope stage (OPLL)
         //        boolean EG_HAS_REVERB: True if the chip has a faux reverb envelope stage (OPQ/OPZ)
         //           boolean EG_HAS_SSG: True if the chip has SSG envelope support (OPN)
+        //     boolean EG_LOW_PRECISION: True if the envelope has 7 bits of 0.375dB and is cut off near 48dB (OPLL)
         //      boolean MODULATOR_DELAY: True if the modulator is delayed by 1 sample (OPL pre-OPL3)
         //
         private final Map<String, Object> params = new HashMap<>();
@@ -222,6 +223,7 @@ abstract class Fm {
             params.put("EG_HAS_DEPRESS", false);
             params.put("EG_HAS_REVERB", false);
             params.put("EG_HAS_SSG", false);
+            params.put("EG_LOW_PRECISION", false);
             params.put("MODULATOR_DELAY", false);
         }
 
@@ -307,23 +309,42 @@ abstract class Fm {
     @Serdes
     protected static class Operator<RegisterType extends RegistersBase> {
 
+        // the low precision envelope generator EG_LOW_PRECISION is 7 bits vs. 10 bits as found
+        // in all other Yamaha chips; to save 3 bits, the chip drops the two least significant
+        // bits, and also limits the max attenuation to 47.6dB by eliminating the most
+        // significant bit as well. We continue to store the level as if it were 10 bits, so
+        // just simply shifted up 2 bits.
+
+        /** maximum value is 0x7f << 2 (47.6dB), versus 03ff (96dB) */
+        protected final int EG_MAX;
+
         /** "quiet" value, used to optimize when we can skip doing work */
-        protected static final int EG_QUIET = 0x380;
+        protected final int EG_QUIET;
+
+        /** attack rate at which attenuation immediately goes to 0 */
+        protected final int EG_ATTACK_FULL;
+
+        /** true if this operator uses the low precision 7-bit envelope */
+        private final boolean m_eg_low_precision;
 
         /**
          * Constructor.
          */
         protected Operator(Fm.EngineBase<RegisterType> owner, int opOffs) {
+            m_regs = owner.regs();
+            m_owner = owner;
+            m_eg_low_precision = (boolean) m_regs.getParams().get("EG_LOW_PRECISION");
+            EG_MAX = m_eg_low_precision ? (0x7f << 2) : 0x3ff;
+            EG_QUIET = m_eg_low_precision ? EG_MAX - 1 : 0x380;
+            EG_ATTACK_FULL = m_eg_low_precision ? 60 : 62;
             m_choffs = 0;
             m_opoffs = opOffs;
             m_phase = 0;
-            m_env_attenuation = 0x3ff;
+            m_env_attenuation = EG_MAX;
             m_env_state = EG_RELEASE;
             m_ssg_inverted = false;
             m_key_state = 0;
             m_keyon_live = 0;
-            m_regs = owner.regs();
-            m_owner = owner;
         }
 
         /**
@@ -346,7 +367,7 @@ abstract class Fm {
         public void reset() {
             // reset our data
             m_phase = 0;
-            m_env_attenuation = 0x3ff;
+            m_env_attenuation = EG_MAX;
             m_env_state = EG_RELEASE;
             m_ssg_inverted = false;
             m_key_state = 0;
@@ -396,6 +417,10 @@ abstract class Fm {
             // clock the envelope if on an envelope cycle; env_counter is a x.2 value
             if (bitfield(env_counter, 0, 2) == 0)
                 clock_envelope(env_counter >> 2);
+
+            // transition from depress to attack after the envelope is updated
+            if ((boolean) m_regs.getParams().get("EG_HAS_DEPRESS") && m_env_state == EG_DEPRESS && m_env_attenuation >= 0x1f0)
+                start_attack(false);
 
             // clock the phase
             clock_phase(lfo_raw_pm);
@@ -500,8 +525,8 @@ abstract class Fm {
             if (!is_restart)
                 m_phase = 0;
 
-            // if the attack rate >= 62 then immediately go to max attenuation
-            if (m_cache.eg_rate[EG_ATTACK.ordinal()] >= 62)
+            // if the attack rate >= EG_ATTACK_FULL then immediately go to max attenuation
+            if (m_cache.eg_rate[EG_ATTACK.ordinal()] >= EG_ATTACK_FULL)
                 m_env_attenuation = 0;
         }
 
@@ -538,7 +563,7 @@ abstract class Fm {
                 if (keyState != 0) {
                     // OPLL has a DP ("depress"?) state to bring the volume
                     // down before starting the attack
-                    if ((boolean) m_regs.getParams().get("EG_HAS_DEPRESS") && m_env_attenuation < 0x200)
+                    if ((boolean) m_regs.getParams().get("EG_HAS_DEPRESS") && m_env_attenuation < 0x1f0)
                         m_env_state = EG_DEPRESS;
                     else
                         start_attack(false);
@@ -605,6 +630,11 @@ abstract class Fm {
          * according to the given count.
          */
         private void clock_envelope(int env_counter) {
+            if (m_eg_low_precision) {
+                clock_envelope_opll(env_counter);
+                return;
+            }
+
             // handle attack->decay transitions
             if (m_env_state == EG_ATTACK && m_env_attenuation == 0)
                 m_env_state = EG_DECAY;
@@ -636,11 +666,11 @@ abstract class Fm {
 
             // attack is the only one that increases
             if (m_env_state == EG_ATTACK) {
-                // glitch means that attack rates of 62/63 don't increment if
-                // changed after the initial key on (where they are handled
+                // glitch means that attack rates of EG_ATTACK_FULL or above don't
+                // increment if changed after the initial key on (where they are handled
                 // specially); nukeykt confirms this happens on OPM, OPN, OPL/OPLL
                 // at least so assuming it is true for everyone
-                if (rate < 62)
+                if (rate < EG_ATTACK_FULL)
                     m_env_attenuation += (~m_env_attenuation * increment) >> 4;
             }
 
@@ -658,14 +688,96 @@ abstract class Fm {
                 if (m_env_attenuation >= 0x400)
                     m_env_attenuation = 0x3ff;
 
-                // transition from depress to attack
-                if ((boolean) m_regs.getParams().get("EG_HAS_DEPRESS") && m_env_state == EG_DEPRESS && m_env_attenuation >= 0x200)
-                    start_attack(false);
-
                 // transition from release to reverb, should switch at -18dB
                 if ((boolean) m_regs.getParams().get("EG_HAS_REVERB") && m_env_state == EG_RELEASE && m_env_attenuation >= 0xc0)
                     m_env_state = EG_REVERB;
             }
+        }
+
+        /**
+         * Clocks the envelope state according to the given count; the OPLL has a
+         * 7-bit envelope of 0.375dB steps, cut off near 48dB (as in Nuked-OPLL).
+         */
+        private void clock_envelope_opll(int env_counter) {
+            // (OPLL-specific) a falling envelope that has reached the cutoff level
+            // (0x7c, 46.5dB) drops to the maximum (silence) on the next clock
+            if (m_env_attenuation >= (0x7c << 2) && m_env_state != EG_ATTACK)
+                m_env_attenuation = EG_MAX;
+
+            // (OPLL-specific) now extract the 7-bit level from the 10-bit m_env_attenuation
+            int level = (m_env_attenuation >> 2) & 0xffff;
+
+            // handle attack->decay transitions
+            if (m_env_state == EG_ATTACK && level == 0)
+                m_env_state = EG_DECAY;
+
+            // handle decay->sustain transitions; it is important to do this immediately
+            // after the attack->decay transition above in the event that the sustain level
+            // is set to 0 (in which case we will skip right to sustain without doing any
+            // decay); as an example where this can be heard, check the cymbals sound
+            // in channel 0 of shinobi's test mode sound #5
+            //
+            // (OPLL-specific) decay ends only within the sustain level's band of 8 steps,
+            // so a level that is already past it keeps decaying
+            if (m_env_state == EG_DECAY && (level >> 3) == m_cache.eg_sustain)
+                m_env_state = EG_SUSTAIN;
+
+            // fetch the appropriate 6-bit rate value from the cache
+            int rate = m_cache.eg_rate[m_env_state.ordinal()];
+
+            // (OPLL-specific) since level has 2 fewer low bits as compared to the OPL, each
+            // step is the same as 4 clocks of an equivalent OPL rate; for rates below 48,
+            // the OPLL accounts for this by counting 1/4 as often (looking at the low 13
+            // bits as opposed to the low 11 bits)
+            int fraction_bits = (rate < 48) ? 13 : 11;
+
+            // (OPLL-specific) for non-attack rates above 48, the OPLL instead adjusts
+            // the effective rate downward by 8, which has a somewhat different effect
+            if (rate >= 48 && m_env_state != EG_ATTACK)
+                rate -= 8;
+
+            // (OPLL-specific) attack is the odd case here; for rates above 48, it allows
+            // the counting to continue at the 4x rate, while below 48 it replicates the
+            // 4x rate by counting four times each step, giving a coarser envelope
+            int burst = (m_env_state == EG_ATTACK && rate < 48) ? 4 : 1;
+
+            // compute the rate shift value; this is the shift needed to
+            // apply to the env_counter such that it becomes a 5.fraction_bits fixed
+            // point number
+            int rate_shift = rate >> 2;
+            env_counter <<= rate_shift;
+
+            // (OPLL-specific) see if the fractional part is 0, or one of the first
+            // clocks after 0 in a burst; if not, it's not time to clock
+            if (bitfield(env_counter, 0, fraction_bits) >= (burst << rate_shift))
+                return;
+
+            // determine the increment based on the non-fractional part of env_counter;
+            int relevant_bits = bitfield(env_counter, (rate_shift <= fraction_bits) ? fraction_bits : rate_shift, 3);
+            int increment = attenuation_increment(rate, relevant_bits);
+
+            // attack is the only one that increases
+            if (m_env_state == EG_ATTACK) {
+                // glitch means that attack rates of EG_ATTACK_FULL or above don't
+                // increment if changed after the initial key on (where they are handled
+                // specially); nukeykt confirms this happens on OPM, OPN, OPL/OPLL
+                // at least so assuming it is true for everyone
+                if (rate < EG_ATTACK_FULL)
+                    level = (level + ((~level * increment) >> 4)) & 0xffff;
+            }
+
+            // all other cases are similar
+            else {
+                // just apply the increment
+                level = (level + increment) & 0xffff;
+
+                // clamp the final 7-bit level
+                if (level >= 0x80)
+                    level = 0x7f;
+            }
+
+            // write the level back
+            m_env_attenuation = (level << 2) & 0xffff;
         }
 
         /**
@@ -701,7 +813,7 @@ abstract class Fm {
             result += m_cache.total_level;
 
             // clamp to max, apply shift, and return
-            return Math.min(result, 0x3ff);
+            return Math.min(result, EG_MAX);
         }
 
         // internal state
@@ -1386,8 +1498,10 @@ abstract class Fm {
                 assert m_regs.noise_enable() == 0;
 
                 // precompute the operator 13+17 phase selection value
-                int op13phase = m_operator[13].phase();
-                int op17phase = m_operator[17].phase();
+                int op13 = (OPERATORS > 13) ? 13 : 0;
+                int op17 = (OPERATORS > 17) ? 17 : 0;
+                int op13phase = m_operator[op13].phase();
+                int op17phase = m_operator[op17].phase();
                 int phase_select = (bitfield(op13phase, 2) ^ bitfield(op13phase, 7)) | bitfield(op13phase, 3) | (bitfield(op17phase, 5) ^ bitfield(op17phase, 3));
 
                 // sum over all the desired channels
@@ -1531,6 +1645,11 @@ abstract class Fm {
         @Override
         public void engine_timer_expired(int tNum) {
             assert (tNum == 0 || tNum == 1);
+
+            // keep the index in range when assert() is compiled out; GCC otherwise
+            // warns about the m_timer_running[] write below where csm() is a constant 0
+            if (tNum < 0 || tNum > 1)
+                return;
 
             // update status
             if (tNum == 0 && m_regs.enable_timer_a() != 0)

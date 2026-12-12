@@ -931,6 +931,7 @@ public abstract class Opl {
         protected static final int EG_CLOCK_DIVIDER = 1;
         protected static final int CSM_TRIGGER_MASK = 0;
         protected static final boolean EG_HAS_DEPRESS = true;
+        protected static final boolean EG_LOW_PRECISION = true;
         protected static final boolean MODULATOR_DELAY = true;
         protected static final int STATUS_TIMERA = 0;
         protected static final int STATUS_TIMERB = 0;
@@ -960,6 +961,7 @@ public abstract class Opl {
             getParams().put("EG_CLOCK_DIVIDER", EG_CLOCK_DIVIDER);
             getParams().put("CSM_TRIGGER_MASK", CSM_TRIGGER_MASK);
             getParams().put("EG_HAS_DEPRESS", EG_HAS_DEPRESS);
+            getParams().put("EG_LOW_PRECISION", EG_LOW_PRECISION);
             getParams().put("MODULATOR_DELAY", MODULATOR_DELAY);
             getParams().put("STATUS_TIMERA", STATUS_TIMERA);
             getParams().put("STATUS_TIMERB", STATUS_TIMERB);
@@ -1179,10 +1181,9 @@ public abstract class Opl {
             if (ksl != 0)
                 cache.total_level += opl_key_scale_atten(bitfield(block_freq, 9, 3), bitfield(block_freq, 5, 4)) << ksl;
 
-            // 4-bit sustain level, but 15 means 31 so effectively 5 bits
+            // 4-bit sustain level in 3dB steps; unlike OPL, 15 is 45dB, not 93dB;
+            // left unshifted, as only the OPLL's own clock_envelope() reads it
             cache.eg_sustain = op_sustain_level(opOffs);
-            cache.eg_sustain |= (cache.eg_sustain + 1) & 0x10;
-            cache.eg_sustain <<= 5;
 
             // The envelope diagram in the YM2413 datasheet gives values for these
             // in ms from 0->48dB. The attack/decay tables give values in ms from
@@ -1198,22 +1199,42 @@ public abstract class Opl {
             // the instrument data. In this case, Relief Pitcher's credit sound bears out
             // that the Release Rate is used during sustain, and that the constant RR
             // (or RS) is used during the release phase.
-            final int DP = 12 * 4;
-            final int RR = 7 * 4;
-            final int RS = 5 * 4;
+            final int DP = 12;
+            final int RR = 7;
+            final int RS = 5;
 
-            // determine KSR adjustment for envelope rates
+            // determine KSR adjustment for envelope rates; it applies to the fixed
+            // DP, RR and RS rates as well
             int ksrVal = keycode >> (2 * (op_ksr(opOffs) ^ 1));
-            cache.eg_rate[EG_DEPRESS.ordinal()] = DP;
+            cache.eg_rate[EG_DEPRESS.ordinal()] = effective_rate(DP * 4, ksrVal);
             cache.eg_rate[EG_ATTACK.ordinal()] = effective_rate(op_attack_rate(opOffs) * 4, ksrVal);
             cache.eg_rate[EG_DECAY.ordinal()] = effective_rate(op_decay_rate(opOffs) * 4, ksrVal);
+
+            // compute baseline raw sustain/release values based on operator/channel sustain
+            int raw_sustain;
+            int raw_release;
             if (op_eg_sustain(opOffs) != 0) {
-                cache.eg_rate[EG_SUSTAIN.ordinal()] = 0;
-                cache.eg_rate[EG_RELEASE.ordinal()] = ch_sustain(chOffs) != 0 ? RS : effective_rate(op_release_rate(opOffs) * 4, ksrVal);
+                raw_sustain = 0;
+                raw_release = ch_sustain(chOffs) != 0 ? RS : op_release_rate(opOffs);
             } else {
-                cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(op_release_rate(opOffs) * 4, ksrVal);
-                cache.eg_rate[EG_RELEASE.ordinal()] = ch_sustain(chOffs) != 0 ? RS : RR;
+                raw_sustain = op_release_rate(opOffs);
+                raw_release = ch_sustain(chOffs) != 0 ? RS : RR;
             }
+
+            // the modulator does not release on key off: its envelope holds until the
+            // next key on; in rhythm mode, HH and TOM sit in the modulator slots of
+            // channels 7 and 8 and release at their own RR whatever EGT, since the
+            // fixed RR of percussive instruments applies to carriers only
+            if (bitfield(opOffs, 0) == 0) {
+                if (!(rhythm_enable() != 0 && chOffs >= 7))
+                    raw_release = 0;
+                else if (op_eg_sustain(opOffs) == 0 && ch_sustain(chOffs) == 0)
+                    raw_release = op_release_rate(opOffs);
+            }
+
+            // set final values after applying KSR
+            cache.eg_rate[EG_SUSTAIN.ordinal()] = effective_rate(raw_sustain * 4, ksrVal);
+            cache.eg_rate[EG_RELEASE.ordinal()] = effective_rate(raw_release * 4, ksrVal);
         }
 
         /**
@@ -1737,6 +1758,7 @@ public abstract class Opl {
         public void save(OutputStream os) throws IOException {
             Serdes.Util.serialize(this, os);
             m_fm.save(os);
+            m_adpcm_b.save(os);
         }
 
         /**
@@ -1746,6 +1768,7 @@ public abstract class Opl {
         public void restore(InputStream is) throws IOException {
             Serdes.Util.deserialize(is, this);
             m_fm.restore(is);
+            m_adpcm_b.restore(is);
         }
 
         // pass-through helpers
@@ -1789,7 +1812,7 @@ public abstract class Opl {
                     result = m_fm.intf().ymfm_external_read(IO, 1);
                     break;
 
-                case 0x09:  // ADPCM data
+                case 0x0f:  // ADPCM data
                 case 0x1a:
                     result = m_adpcm_b.read(m_address - 0x07);
                     break;
@@ -1848,6 +1871,8 @@ public abstract class Opl {
             switch (m_address) {
                 case 0x04:  // IRQ control
                     m_fm.write(m_address, data);
+                    if ((data & STATUS_ADPCM_B_EOS) != 0)
+                        m_adpcm_b.clear_status(Adpcm.ChannelB.STATUS_EOS);
                     read_status();
                     break;
 

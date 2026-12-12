@@ -503,7 +503,7 @@ public abstract class YmFm {
          * the chip implementation calls this whenever data is read from outside
          * of the chip; our responsibility is to provide the data requested
          */
-        int ymfm_external_read(YmFm.AccessClass type, int address) {
+        public int ymfm_external_read(YmFm.AccessClass type, int address) {
             return 0;
         }
 
@@ -511,7 +511,7 @@ public abstract class YmFm {
          * the chip implementation calls this whenever data is written outside
          * of the chip; our responsibility is to pass the written data on to any consumers
          */
-        void ymfm_external_write(AccessClass type, int address, int data) {
+        public void ymfm_external_write(AccessClass type, int address, int data) {
         }
 
         /**

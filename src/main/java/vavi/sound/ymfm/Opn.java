@@ -238,7 +238,7 @@ public abstract class Opn {
         }
 
         /** Returns an array of operator indices for each channel */
-        protected static int[] s_fixed_map;
+        // s_fixed_map is defined per subclass (OpnRegisters / OpnaRegisters)
 
         /** read a register value */
         public final int read(int address) {
@@ -753,14 +753,12 @@ public abstract class Opn {
             super(false);
         }
 
-        static {
-            // false
-            s_fixed_map = new int[] {
-                    operator_list(0, 6, 3, 9),  // Channel 0 operators
-                    operator_list(1, 7, 4, 10),  // Channel 1 operators
-                    operator_list(2, 8, 5, 11),  // Channel 2 operators
-            };
-        }
+        // false
+        private static final int[] s_fixed_map = {
+                operator_list(0, 6, 3, 9),  // Channel 0 operators
+                operator_list(1, 7, 4, 10),  // Channel 1 operators
+                operator_list(2, 8, 5, 11),  // Channel 2 operators
+        };
 
         /**
          * Returns an array of operator
@@ -787,17 +785,15 @@ public abstract class Opn {
             super(true);
         }
 
-        static {
-            // true
-            s_fixed_map = new int[] {
-                    operator_list(0, 6, 3, 9),  // Channel 0 operators
-                    operator_list(1, 7, 4, 10),  // Channel 1 operators
-                    operator_list(2, 8, 5, 11),  // Channel 2 operators
-                    operator_list(12, 18, 15, 21),  // Channel 3 operators
-                    operator_list(13, 19, 16, 22),  // Channel 4 operators
-                    operator_list(14, 20, 17, 23),  // Channel 5 operators
-            };
-        }
+        // true
+        private static final int[] s_fixed_map = {
+                operator_list(0, 6, 3, 9),  // Channel 0 operators
+                operator_list(1, 7, 4, 10),  // Channel 1 operators
+                operator_list(2, 8, 5, 11),  // Channel 2 operators
+                operator_list(12, 18, 15, 21),  // Channel 3 operators
+                operator_list(13, 19, 16, 22),  // Channel 4 operators
+                operator_list(14, 20, 17, 23),  // Channel 5 operators
+        };
 
         /**
          * Returns an array of operator
@@ -1838,9 +1834,10 @@ public abstract class Opn {
                 m_adpcm_b.write(m_address & 0x0f, data);
             } else if (m_address == 0x110) {
                 // 110: IRQ flag control
-                if (bitfield(data, 7) != 0)
+                if (bitfield(data, 7) != 0) {
                     m_fm.set_reset_status(0, 0xff);
-                else {
+                    m_adpcm_b.clear_status(ChannelB.STATUS_EOS | ChannelB.STATUS_PLAYING);
+                } else {
                     m_flag_control = data;
                     m_fm.set_irq_mask(m_irq_enable & ~m_flag_control & 0x1f);
                 }
@@ -2748,6 +2745,8 @@ public abstract class Opn {
                 // 1C: EOS flag reset
                 m_flag_mask = ~data & EOS_FLAGS_MASK;
                 m_eos_status &= ~(data & EOS_FLAGS_MASK);
+                if (bitfield(data, 7) != 0)
+                    m_adpcm_b.clear_status(ChannelB.STATUS_EOS);
             } else {
                 // 1D-FF: write to FM
                 m_fm.write(m_address, data);
@@ -3039,11 +3038,20 @@ public abstract class Opn {
 
         /**
          * Handles a write to the data register.
+         * <p>
+         * The YM2612 has two register banks: the first holds channels 1-3 and the
+         * mode registers, the second holds channels 4-6. The address port written
+         * to chooses the bank, and the chip remembers that choice: a channel or
+         * operator register (30-B6 in either bank) then takes its value from either
+         * data port. The mode registers (21-2B) exist only in the first bank and
+         * take their value only from the first data port.
          */
         public void write_data(int data) {
-            // ignore if paired with upper address
-            if (bitfield(m_address, 8) != 0)
+            // 100-1FF: the same as a write to the upper data register
+            if (bitfield(m_address, 8) != 0) {
+                write_data_hi(data);
                 return;
+            }
 
             if (m_address == 0x2a) {
                 // 2A: DAC data (most significant 8 bits)
@@ -3075,11 +3083,11 @@ public abstract class Opn {
          * Handles a write to the upper data register.
          */
         public void write_data_hi(int data) {
-            // ignore if paired with upper address
-            if (bitfield(m_address, 8) == 0)
+            // 00-2F, 100-12F: the mode registers take data from the lower port only
+            if ((m_address & 0xff) < 0x30)
                 return;
 
-            // 100-1FF: write to FM
+            // 30-FF, 130-1FF: write to FM
             m_fm.write(m_address, data);
 
             // mark busy for a bit
